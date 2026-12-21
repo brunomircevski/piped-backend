@@ -112,7 +112,7 @@ public class DownloaderImpl extends Downloader {
         }, Multithreading.getCachedExecutor());
 
         try {
-            return responseFuture.get(10, TimeUnit.SECONDS);
+            return responseFuture.get(15, TimeUnit.SECONDS);
         } catch (InterruptedException | ExecutionException | TimeoutException e) {
             throw new IOException(e);
         }

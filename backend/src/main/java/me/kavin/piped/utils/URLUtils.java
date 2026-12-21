@@ -45,7 +45,7 @@ public class URLUtils {
     }
 
     public static String getLastThumbnail(final List<Image> thumbnails) {
-        return thumbnails.isEmpty() ? null : rewriteURL(thumbnails.getLast().getUrl());
+        return thumbnails == null || thumbnails.isEmpty() ? null : rewriteURL(thumbnails.getLast().getUrl());
     }
 
     public static String rewriteVideoURL(final String old, final Map<String, String> extraParams) {
@@ -61,8 +61,8 @@ public class URLUtils {
             url = new URL(old);
         } catch (MalformedURLException e) {
             ExceptionHandler.handle(e);
+            return old;
         }
-        assert url != null;
 
         final String host = url.getHost();
 
@@ -86,11 +86,16 @@ public class URLUtils {
             String[] pairs = query.split("&");
 
             for (String pair : pairs) {
+                if (pair.isEmpty()) continue;
                 int idx = pair.indexOf("=");
-                queryPairs.add(List.of(
-                        silentDecode(pair.substring(0, idx)),
-                        silentDecode(pair.substring(idx + 1))
-                ));
+                if (idx < 0) {
+                    queryPairs.add(List.of(silentDecode(pair), ""));
+                } else {
+                    queryPairs.add(List.of(
+                            silentDecode(pair.substring(0, idx)),
+                            silentDecode(pair.substring(idx + 1))
+                    ));
+                }
             }
         }
 

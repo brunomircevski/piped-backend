@@ -1,0 +1,39 @@
+name: Docker image
+
+# Builds the backend image on every push to main and publishes it as
+# ghcr.io/<owner>/piped-backend:latest.
+
+on:
+    push:
+        branches: [main]
+        paths-ignore:
+            - "**.md"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    packages: write
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - uses: docker/build-push-action@v7
+              with:
+                  context: .
+                  push: true
+                  # A plain single image: attestations add separate "untagged" versions
+                  # in GHCR, and deleting those breaks the tag.
+                  provenance: false
+                  sbom: false
+                  build-args: |
+                      VERSION=${{ github.sha }}
+                  tags: ghcr.io/${{ github.repository_owner }}/piped-backend:latest

@@ -31,7 +31,9 @@ import java.security.Security;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -87,11 +89,17 @@ public class Main {
             System.exit(1);
         }
 
-        Multithreading.runAsync(() -> Thread.ofVirtual().start(new SyncRunner(
-                new OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build(),
-                MATRIX_SERVER,
-                MatrixHelper.MATRIX_TOKEN)
-        ));
+        if (!Constants.DISABLE_MATRIX) {
+            Multithreading.runAsync(() -> {
+                if (MatrixHelper.AVAILABLE) {
+                    Thread.ofVirtual().start(new SyncRunner(
+                            new OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build(),
+                            MATRIX_SERVER,
+                            MatrixHelper.MATRIX_TOKEN)
+                    );
+                }
+            });
+        }
 
         new Timer().scheduleAtFixedRate(new TimerTask() {
             @Override
@@ -274,21 +282,78 @@ public class Main {
                         long periodMs = TimeUnit.MINUTES.toMillis(Constants.FEED_REFRESH_MINUTES);
                         long delay = channelIds.isEmpty() ? periodMs : Math.max(1, periodMs / channelIds.size());
 
-                        System.out.println("FeedRefresh: " + channelIds.size() + " channels, one every " + delay + "ms");
+                        System.out.println("FeedRefresh: " + channelIds.size() + " channels ("
+                                + (Constants.FEED_REFRESH_RSS ? "RSS" : "InnerTube")
+                                + "), one every " + delay + "ms");
+
+                        int consecutiveFailures = 0;
 
                         for (String channelId : channelIds) {
                             try {
-                                var info = ChannelInfo.getInfo("https://youtube.com/channel/" + channelId);
-                                var tabInfo = ChannelHelpers.videosTabInfo(info);
-                                if (tabInfo != null)
-                                    Multithreading.runAsync(() -> ChannelHelpers.federateChannelVideos(tabInfo));
-                                Multithreading.runAsync(() -> ChannelHelpers.federateChannelInfo(info));
-                                if (tabInfo != null)
-                                    ChannelHelpers.updateChannelVideos(info, tabInfo);
+                                CompletableFuture.runAsync(() -> {
+                                    try {
+                                        if (Constants.FEED_REFRESH_RSS) {
+                                            ChannelHelpers.refreshChannelViaRss(channelId);
+                                        } else {
+                                            var info = ChannelInfo.getInfo("https://youtube.com/channel/" + channelId);
+                                            if (!Constants.DISABLE_MATRIX)
+                                                Multithreading.runAsync(() -> ChannelHelpers.federateChannelInfo(info));
+
+                                            if (Constants.FEED_REFRESH_VIDEOS) {
+                                                try {
+                                                    ChannelHelpers.refreshChannelTab(info, ChannelHelpers.videosTabInfo(info));
+                                                } catch (Exception e) {
+                                                    ExceptionHandler.handle(e);
+                                                }
+                                            }
+                                            if (Constants.FEED_REFRESH_SHORTS) {
+                                                try {
+                                                    ChannelHelpers.refreshChannelTab(info, ChannelHelpers.shortsTabInfo(info));
+                                                } catch (Exception e) {
+                                                    ExceptionHandler.handle(e);
+                                                }
+                                            }
+                                            if (Constants.FEED_REFRESH_LIVESTREAMS) {
+                                                try {
+                                                    ChannelHelpers.refreshChannelTab(info, ChannelHelpers.livestreamsTabInfo(info));
+                                                } catch (Exception e) {
+                                                    ExceptionHandler.handle(e);
+                                                }
+                                            }
+                                        }
+                                    } catch (Exception e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                }, Multithreading.getCachedExecutor()).get(60, TimeUnit.SECONDS);
+                                consecutiveFailures = 0;
+                            } catch (TimeoutException e) {
+                                System.err.println("FeedRefresh: timed out after 60s for channel " + channelId);
+                                consecutiveFailures++;
+                            } catch (ExecutionException e) {
+                                Throwable cause = e.getCause();
+                                if (cause instanceof RuntimeException re && re.getCause() instanceof Exception inner) {
+                                    ExceptionHandler.handle(inner);
+                                } else if (cause instanceof Exception ex) {
+                                    ExceptionHandler.handle(ex);
+                                } else {
+                                    ExceptionHandler.handle(e);
+                                }
+                                consecutiveFailures++;
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw e;
                             } catch (Exception e) {
                                 ExceptionHandler.handle(e);
+                                consecutiveFailures++;
                             }
-                            Thread.sleep(delay);
+
+                            if (consecutiveFailures >= 5) {
+                                System.err.println("FeedRefresh: " + consecutiveFailures + " consecutive failures, pausing for 5 minutes");
+                                Thread.sleep(TimeUnit.MINUTES.toMillis(5));
+                                consecutiveFailures = 0;
+                            } else {
+                                Thread.sleep(delay);
+                            }
                         }
 
                         if (channelIds.isEmpty())

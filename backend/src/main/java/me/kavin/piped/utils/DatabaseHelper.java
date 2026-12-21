@@ -68,6 +68,7 @@ public class DatabaseHelper {
     }
 
     public static List<Channel> getChannelsFromIds(SharedSessionContract s, Collection<String> id) {
+        if (id == null || id.isEmpty()) return List.of();
         CriteriaBuilder cb = s.getCriteriaBuilder();
         CriteriaQuery<Channel> cr = cb.createQuery(Channel.class);
         Root<Channel> root = cr.from(Channel.class);
@@ -86,6 +87,7 @@ public class DatabaseHelper {
     }
 
     public static List<Video> getVideosFromIds(SharedSessionContract s, Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) return List.of();
         CriteriaBuilder cb = s.getCriteriaBuilder();
         CriteriaQuery<Video> cr = cb.createQuery(Video.class);
         Root<Video> root = cr.from(Video.class);
@@ -153,6 +155,7 @@ public class DatabaseHelper {
     }
 
     public static List<PlaylistVideo> getPlaylistVideosFromIds(SharedSessionContract s, Collection<String> id) {
+        if (id == null || id.isEmpty()) return List.of();
         CriteriaBuilder cb = s.getCriteriaBuilder();
         CriteriaQuery<PlaylistVideo> cr = cb.createQuery(PlaylistVideo.class);
         Root<PlaylistVideo> root = cr.from(PlaylistVideo.class);
@@ -226,11 +229,13 @@ public class DatabaseHelper {
                     .filter(StreamInfoItem.class::isInstance)
                     .map(StreamInfoItem.class::cast)
                     .forEach(item -> {
-                        long time = item.getUploadDate() != null
-                                ? item.getUploadDate().offsetDateTime().toInstant().toEpochMilli()
+                        var uploadDate = item.getUploadDate();
+                        long timeForRetention = uploadDate != null
+                                ? uploadDate.offsetDateTime().toInstant().toEpochMilli()
                                 : System.currentTimeMillis();
-                        if ((System.currentTimeMillis() - time) < TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION))
-                            VideoHelpers.handleNewVideo(item.getUrl(), time, channel);
+                        if ((System.currentTimeMillis() - timeForRetention) < TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION))
+                            VideoHelpers.handleNewVideo(item.getUrl(),
+                                    uploadDate != null ? timeForRetention : -1L, channel);
                     });
         });
 

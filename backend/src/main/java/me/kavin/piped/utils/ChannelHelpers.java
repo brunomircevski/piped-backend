@@ -17,6 +17,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.time.DurationFormatUtils;
 import org.apache.commons.text.StringEscapeUtils;
 import org.hibernate.StatelessSession;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
+import org.jsoup.parser.Parser;
 import org.schabi.newpipe.extractor.channel.ChannelInfo;
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo;
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs;
@@ -28,9 +32,13 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -124,10 +132,11 @@ public class ChannelHelpers {
                         .stream()
                         .filter(StreamInfoItem.class::isInstance)
                         .map(StreamInfoItem.class::cast).forEach(item -> {
-                            long time = item.getUploadDate() != null
-                                    ? item.getUploadDate().offsetDateTime().toInstant().toEpochMilli()
+                            var uploadDate = item.getUploadDate();
+                            long timeForRetention = uploadDate != null
+                                    ? uploadDate.offsetDateTime().toInstant().toEpochMilli()
                                     : System.currentTimeMillis();
-                            if (System.currentTimeMillis() - time < TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION))
+                            if (System.currentTimeMillis() - timeForRetention < TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION))
                                 try {
                                     String id = YOUTUBE_SERVICE.getStreamLHFactory().getId(item.getUrl());
                                     var video = videos.stream()
@@ -135,8 +144,9 @@ public class ChannelHelpers {
                                             .findFirst();
                                     if (video.isPresent()) {
                                         VideoHelpers.updateVideo(id, item);
-                                    } else {
-                                        VideoHelpers.handleNewVideo("https://youtube.com/watch?v=" + id, time, channel);
+                                    } else if (uploadDate != null || !VideoHelpers.isKnownOldVideo(id)) {
+                                        VideoHelpers.handleNewVideo("https://youtube.com/watch?v=" + id,
+                                                uploadDate != null ? timeForRetention : -1L, channel);
                                     }
                                 } catch (Exception e) {
                                     ExceptionHandler.handle(e);
@@ -146,12 +156,143 @@ public class ChannelHelpers {
         }
     }
 
-    public static ChannelTabInfo videosTabInfo(ChannelInfo info) throws ExtractionException, IOException {
-        var preloadedVideosTab = collectPreloadedTabs(info.getTabs())
+    private static ChannelTabInfo tabInfo(ChannelInfo info, String tabId) throws ExtractionException, IOException {
+        var preloadedTab = collectPreloadedTabs(info.getTabs())
                 .stream()
-                .filter(tab -> tab.getContentFilters().contains(ChannelTabs.VIDEOS))
+                .filter(tab -> tab.getContentFilters().contains(tabId))
                 .findFirst();
-        return preloadedVideosTab.isPresent() ? ChannelTabInfo.getInfo(YOUTUBE_SERVICE, preloadedVideosTab.get()) : null;
+        if (preloadedTab.isPresent()) {
+            return ChannelTabInfo.getInfo(YOUTUBE_SERVICE, preloadedTab.get());
+        }
+        var tabHandler = info.getTabs()
+                .stream()
+                .filter(tab -> tab.getContentFilters().contains(tabId))
+                .findFirst();
+        return tabHandler.isPresent() ? ChannelTabInfo.getInfo(YOUTUBE_SERVICE, tabHandler.get()) : null;
+    }
+
+    public static ChannelTabInfo videosTabInfo(ChannelInfo info) throws ExtractionException, IOException {
+        return tabInfo(info, ChannelTabs.VIDEOS);
+    }
+
+    public static ChannelTabInfo shortsTabInfo(ChannelInfo info) throws ExtractionException, IOException {
+        return tabInfo(info, ChannelTabs.SHORTS);
+    }
+
+    public static ChannelTabInfo livestreamsTabInfo(ChannelInfo info) throws ExtractionException, IOException {
+        return tabInfo(info, ChannelTabs.LIVESTREAMS);
+    }
+
+    public static void refreshChannelTab(ChannelInfo info, ChannelTabInfo tabInfo) {
+        if (tabInfo == null) return;
+        if (!Constants.DISABLE_MATRIX)
+            Multithreading.runAsync(() -> federateChannelVideos(tabInfo));
+        updateChannelVideos(info, tabInfo);
+    }
+
+    /**
+     * Lightweight feed refresh via YouTube's public Atom RSS feed.
+     * Avoids hammering InnerTube /browse on every cycle (which triggers IP bot checks)
+     * while picking up videos, Shorts, and livestreams with exact publish timestamps.
+     */
+    public static void refreshChannelViaRss(String channelId) throws Exception {
+        var channel = DatabaseHelper.getChannelFromId(channelId);
+        if (channel == null) return;
+
+        String xml = RequestUtils.sendGet("https://www.youtube.com/feeds/videos.xml?channel_id=" + channelId)
+                .get(15, TimeUnit.SECONDS);
+        Document doc = Jsoup.parse(xml, "", Parser.xmlParser());
+
+        String feedTitle = doc.select("feed > title").text();
+        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION);
+
+        record RssItem(String id, String title, long publishedMs, String thumbnail, long views) {}
+        List<RssItem> recent = new ArrayList<>();
+
+        for (Element entry : doc.select("entry")) {
+            String videoId = entry.select("yt|videoId").text();
+            if (StringUtils.isBlank(videoId)) continue;
+
+            String publishedStr = entry.select("published").text();
+            long publishedMs;
+            try {
+                publishedMs = OffsetDateTime.parse(publishedStr).toInstant().toEpochMilli();
+            } catch (Exception e) {
+                continue;
+            }
+            if (publishedMs < cutoff) continue;
+
+            String title = entry.select("title").text();
+            String thumb = entry.select("media|thumbnail").attr("url");
+            if (StringUtils.isBlank(thumb)) {
+                thumb = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+            }
+            long views = -1;
+            String viewsAttr = entry.select("media|statistics").attr("views");
+            if (!StringUtils.isBlank(viewsAttr)) {
+                try {
+                    views = Long.parseLong(viewsAttr);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            recent.add(new RssItem(videoId, title, publishedMs, thumb, views));
+        }
+
+        try (StatelessSession s = DatabaseSessionFactory.createStatelessSession()) {
+            if (!StringUtils.isBlank(feedTitle)) {
+                updateChannel(s, channel, StringUtils.abbreviate(feedTitle, 100), null, channel.isVerified());
+            }
+
+            if (recent.isEmpty()) return;
+
+            Set<String> ids = recent.stream().map(RssItem::id).collect(Collectors.toUnmodifiableSet());
+            Map<String, Video> existingById = new HashMap<>();
+            for (Video v : DatabaseHelper.getVideosFromIds(s, ids)) {
+                existingById.put(v.getId(), v);
+            }
+
+            for (RssItem item : recent) {
+                Video existing = existingById.get(item.id());
+                if (existing != null) {
+                    long dur = existing.getDuration();
+                    if (dur <= 0) {
+                        var vd = StreamFallbackExtractor.fetchVideoDetailsLightweight(item.id());
+                        if (vd != null) {
+                            try {
+                                dur = Long.parseLong(vd.path("lengthSeconds").asText("0"));
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                    VideoHelpers.updateVideo(item.id(), item.views(), dur, item.title());
+                } else {
+                    long duration = 0;
+                    boolean isShort = false;
+                    var vd = StreamFallbackExtractor.fetchVideoDetailsLightweight(item.id());
+                    if (vd != null) {
+                        try {
+                            duration = Long.parseLong(vd.path("lengthSeconds").asText("0"));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    try {
+                        isShort = VideoHelpers.isShort(item.id());
+                    } catch (Exception ignored) {
+                    }
+                    Video video = new Video(
+                            item.id(),
+                            item.title(),
+                            Math.max(0, item.views()),
+                            duration,
+                            item.publishedMs(),
+                            item.thumbnail(),
+                            isShort,
+                            channel
+                    );
+                    VideoHelpers.insertVideo(video);
+                }
+            }
+        }
     }
 
     public static void federateChannelVideos(ChannelTabInfo tabInfo) {

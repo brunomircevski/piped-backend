@@ -19,8 +19,8 @@ public class ExceptionHandler {
 
     public static Exception handle(Exception e, String path) {
 
-        if (e.getCause() != null && (e instanceof ExecutionException || e instanceof CompletionException))
-            e = (Exception) e.getCause();
+        if (e.getCause() instanceof Exception cause && (e instanceof ExecutionException || e instanceof CompletionException))
+            e = cause;
 
         if (e instanceof ContentNotAvailableException || e instanceof ErrorResponse)
             return e;

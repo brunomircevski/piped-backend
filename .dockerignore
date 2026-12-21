@@ -1,0 +1,9 @@
+.git
+.github
+docs
+scripts
+README.md
+MAINTAINING.md
+backend/.git
+backend/.gradle
+backend/build

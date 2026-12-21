@@ -6,11 +6,15 @@ import me.kavin.piped.consts.Constants;
 import me.kavin.piped.utils.obj.db.Video;
 import org.apache.commons.lang3.StringUtils;
 import org.hibernate.StatelessSession;
+import org.schabi.newpipe.extractor.Image;
+import org.schabi.newpipe.extractor.localization.DateWrapper;
 import org.schabi.newpipe.extractor.stream.StreamExtractor;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 import org.schabi.newpipe.extractor.stream.StreamInfoItem;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -21,6 +25,49 @@ import static org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import static org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.prepareDesktopJsonBuilder;
 
 public class VideoHelpers {
+    private static final int MAX_OLD_VIDEO_CACHE = 20_000;
+    private static final long OLD_VIDEO_TTL_MS = TimeUnit.DAYS.toMillis(7);
+    private static final ConcurrentHashMap<String, Long> OLD_VIDEO_CACHE = new ConcurrentHashMap<>();
+
+    public static boolean isKnownOldVideo(String videoId) {
+        Long checkedAt = OLD_VIDEO_CACHE.get(videoId);
+        if (checkedAt == null) return false;
+        if (System.currentTimeMillis() - checkedAt > OLD_VIDEO_TTL_MS) {
+            OLD_VIDEO_CACHE.remove(videoId, checkedAt);
+            return false;
+        }
+        return true;
+    }
+
+    private static void markOldVideo(String videoId) {
+        if (OLD_VIDEO_CACHE.size() >= MAX_OLD_VIDEO_CACHE) {
+            OLD_VIDEO_CACHE.clear();
+        }
+        OLD_VIDEO_CACHE.put(videoId, System.currentTimeMillis());
+    }
+
+    private static String extractChannelId(String uploaderUrl) {
+        if (StringUtils.isBlank(uploaderUrl)) return null;
+        String id = StringUtils.substringAfter(uploaderUrl, "/channel/");
+        return ChannelHelpers.isValidId(id) ? id : null;
+    }
+
+    private static String lastThumbnailUrl(List<Image> thumbnails) {
+        return thumbnails == null || thumbnails.isEmpty() ? "" : thumbnails.getLast().getUrl();
+    }
+
+    private static long pickUploaded(DateWrapper extractorDate, long providedTime) {
+        Long fromExtractor = extractorDate != null
+                ? extractorDate.offsetDateTime().toInstant().toEpochMilli()
+                : null;
+        Long fromCaller = providedTime > 0 ? providedTime : null;
+
+        if (fromExtractor != null && fromCaller != null) return Math.max(fromExtractor, fromCaller);
+        if (fromExtractor != null) return fromExtractor;
+        if (fromCaller != null) return fromCaller;
+        return System.currentTimeMillis();
+    }
+
     public static void handleNewVideo(String url, long time, me.kavin.piped.utils.obj.db.Channel channel) {
         try {
             var extractor = YOUTUBE_SERVICE.getStreamExtractor(url);
@@ -33,9 +80,11 @@ public class VideoHelpers {
 
     public static void handleNewVideo(StreamInfo info, long time, me.kavin.piped.utils.obj.db.Channel channel) throws Exception {
 
-        if (channel == null)
-            channel = DatabaseHelper.getChannelFromId(
-                    info.getUploaderUrl().substring("https://www.youtube.com/channel/".length()));
+        if (channel == null) {
+            String channelId = extractChannelId(info.getUploaderUrl());
+            if (channelId != null)
+                channel = DatabaseHelper.getChannelFromId(channelId);
+        }
 
         long infoTime = info.getUploadDate() != null ? info.getUploadDate().offsetDateTime().toInstant().toEpochMilli()
                 : System.currentTimeMillis();
@@ -49,7 +98,7 @@ public class VideoHelpers {
                 if (!DatabaseHelper.doesVideoExist(s, info.getId())) {
 
                     Video video = new Video(info.getId(), info.getName(), info.getViewCount(), info.getDuration(),
-                            Math.max(infoTime, time), info.getThumbnails().getLast().getUrl(), info.isShortFormContent(), channel);
+                            pickUploaded(info.getUploadDate(), time), lastThumbnailUrl(info.getThumbnails()), info.isShortFormContent(), channel);
 
                     insertVideo(video);
                     return;
@@ -58,14 +107,18 @@ public class VideoHelpers {
 
             updateVideo(info.getId(), info, time);
 
+        } else if (info.getUploadDate() != null) {
+            markOldVideo(info.getId());
         }
     }
 
     public static void handleNewVideo(StreamExtractor extractor, long time, me.kavin.piped.utils.obj.db.Channel channel) throws Exception {
 
-        if (channel == null)
-            channel = DatabaseHelper.getChannelFromId(
-                    extractor.getUploaderUrl().substring("https://www.youtube.com/channel/".length()));
+        if (channel == null) {
+            String channelId = extractChannelId(extractor.getUploaderUrl());
+            if (channelId != null)
+                channel = DatabaseHelper.getChannelFromId(channelId);
+        }
 
         long infoTime = Optional.ofNullable(extractor.getUploadDate())
                 .map(date -> date.offsetDateTime().toInstant().toEpochMilli())
@@ -80,12 +133,14 @@ public class VideoHelpers {
                     boolean isShort = extractor.isShortFormContent() || isShort(extractor.getId());
 
                     Video video = new Video(extractor.getId(), extractor.getName(), extractor.getViewCount(), extractor.getLength(),
-                            Math.max(infoTime, time), extractor.getThumbnails().getLast().getUrl(), isShort, channel);
+                            pickUploaded(extractor.getUploadDate(), time), lastThumbnailUrl(extractor.getThumbnails()), isShort, channel);
 
                     insertVideo(video);
 
                 }
             }
+        } else if (extractor.getUploadDate() != null) {
+            markOldVideo(extractor.getId());
         }
 
     }
@@ -108,7 +163,8 @@ public class VideoHelpers {
         Multithreading.runAsync(() -> {
             try {
                 if (!updateVideo(id, info.getViewCount(), info.getDuration(), info.getName())) {
-                    var channel = DatabaseHelper.getChannelFromId(StringUtils.substring(info.getUploaderUrl(), -24));
+                    String channelId = extractChannelId(info.getUploaderUrl());
+                    var channel = channelId != null ? DatabaseHelper.getChannelFromId(channelId) : null;
                     if (channel != null)
                         handleNewVideo(info, time, channel);
                 }

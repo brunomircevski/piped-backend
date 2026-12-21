@@ -28,7 +28,7 @@ import java.util.Properties;
 
 public class Constants {
 
-    public static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
+    public static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
     public static final int PORT;
     public static final String HTTP_WORKERS;
@@ -71,6 +71,18 @@ public class Constants {
     public static final boolean FEED_REFRESH;
 
     public static final int FEED_REFRESH_MINUTES;
+
+    public static final boolean FEED_REFRESH_VIDEOS;
+
+    public static final boolean FEED_REFRESH_SHORTS;
+
+    public static final boolean FEED_REFRESH_LIVESTREAMS;
+
+    public static final boolean FEED_REFRESH_RSS;
+
+    public static final boolean STREAM_METADATA_FALLBACK;
+
+    public static final boolean DISABLE_MATRIX;
 
     public static final String RYD_PROXY_URL;
 
@@ -153,6 +165,12 @@ public class Constants {
             DISABLE_PUBSUB = Boolean.parseBoolean(getProperty(prop, "DISABLE_PUBSUB", "false"));
             FEED_REFRESH = Boolean.parseBoolean(getProperty(prop, "FEED_REFRESH", "false"));
             FEED_REFRESH_MINUTES = Integer.parseInt(getProperty(prop, "FEED_REFRESH_MINUTES", "15"));
+            FEED_REFRESH_VIDEOS = Boolean.parseBoolean(getProperty(prop, "FEED_REFRESH_VIDEOS", "true"));
+            FEED_REFRESH_SHORTS = Boolean.parseBoolean(getProperty(prop, "FEED_REFRESH_SHORTS", "true"));
+            FEED_REFRESH_LIVESTREAMS = Boolean.parseBoolean(getProperty(prop, "FEED_REFRESH_LIVESTREAMS", "true"));
+            FEED_REFRESH_RSS = Boolean.parseBoolean(getProperty(prop, "FEED_REFRESH_RSS", "true"));
+            STREAM_METADATA_FALLBACK = Boolean.parseBoolean(getProperty(prop, "STREAM_METADATA_FALLBACK", "true"));
+            DISABLE_MATRIX = Boolean.parseBoolean(getProperty(prop, "DISABLE_MATRIX", "false"));
             RYD_PROXY_URL = getProperty(prop, "RYD_PROXY_URL", "https://ryd-proxy.kavin.rocks");
             SPONSORBLOCK_SERVERS = List.of(getProperty(prop, "SPONSORBLOCK_SERVERS", "https://sponsor.ajay.app,https://sponsorblock.kavin.rocks")
                     .split(","));

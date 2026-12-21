@@ -129,9 +129,16 @@ public class StreamHandlers {
         Throwable exception = null;
 
         try {
-            info = futureStream.get(10, TimeUnit.SECONDS);
+            info = futureStream.get(25, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
             exception = e.getCause();
+            if (StreamFallbackExtractor.shouldFallback(exception)) {
+                Streams fallback = StreamFallbackExtractor.extract(videoId);
+                if (fallback != null) {
+                    applyLbryAndRyd(fallback, futureLbryId, futureLBRY, futureLBRYHls, futureDislikeRating);
+                    return mapper.writeValueAsBytes(fallback);
+                }
+            }
             if (
                 // Some videos, like topic channel videos are not available everywhere
                     !(exception instanceof ContentNotAvailableException contentNotAvailableException && (contentNotAvailableException.getMessage().equals("This video is not available") || contentNotAvailableException.getMessage().equals("Got error: \"Video unavailable\""))) &&
@@ -139,6 +146,13 @@ public class StreamHandlers {
             ) {
                 ExceptionUtils.rethrow(e);
             }
+        } catch (TimeoutException e) {
+            Streams fallback = StreamFallbackExtractor.extract(videoId);
+            if (fallback != null) {
+                applyLbryAndRyd(fallback, futureLbryId, futureLBRY, futureLBRYHls, futureDislikeRating);
+                return mapper.writeValueAsBytes(fallback);
+            }
+            throw e;
         }
 
         if (info == null) {
@@ -231,6 +245,9 @@ public class StreamHandlers {
 
                 return mapper.writeValueAsBytes(streams);
             } else if (Constants.GEO_RESTRICTION_CHECKER_URL == null) {
+                if (exception instanceof Exception ex && !(exception instanceof GeographicRestrictionException)) {
+                    throw ex;
+                }
                 throw new GeographicRestrictionException("This instance does not have a geo restriction checker set in its configuration");
             }
 
@@ -269,18 +286,23 @@ public class StreamHandlers {
 
         if (info.getUploadDate() != null && System.currentTimeMillis() - time < TimeUnit.DAYS.toMillis(Constants.FEED_RETENTION)) {
             VideoHelpers.updateVideo(info.getId(), info, time);
-            StreamInfo finalInfo = info;
-            Multithreading.runAsync(() -> {
-                try {
-                    MatrixHelper.sendEvent("video.piped.stream.info", new FederatedVideoInfo(
-                            finalInfo.getId(), StringUtils.substring(finalInfo.getUploaderUrl(), -24),
-                            finalInfo.getName(),
-                            finalInfo.getDuration(), finalInfo.getViewCount())
-                    );
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            });
+            if (!Constants.DISABLE_MATRIX) {
+                StreamInfo finalInfo = info;
+                Multithreading.runAsync(() -> {
+                    try {
+                        String uploaderId = StringUtils.substringAfter(finalInfo.getUploaderUrl(), "/channel/");
+                        if (ChannelHelpers.isValidId(uploaderId)) {
+                            MatrixHelper.sendEvent("video.piped.stream.info", new FederatedVideoInfo(
+                                    finalInfo.getId(), uploaderId,
+                                    finalInfo.getName(),
+                                    finalInfo.getDuration(), finalInfo.getViewCount())
+                            );
+                        }
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+            }
         }
 
         String lbryId;
@@ -309,6 +331,45 @@ public class StreamHandlers {
 
         return mapper.writeValueAsBytes(streams);
 
+    }
+
+    private static void applyLbryAndRyd(
+            Streams streams,
+            java.util.concurrent.Future<String> futureLbryId,
+            java.util.concurrent.Future<String> futureLBRY,
+            java.util.concurrent.Future<String> futureLBRYHls,
+            java.util.concurrent.Future<Double> futureDislikeRating
+    ) {
+        try {
+            String lbryURL = futureLBRY.get(3, TimeUnit.SECONDS);
+            if (lbryURL != null)
+                streams.videoStreams.add(0, new PipedStream(-1, lbryURL, "MP4", "LBRY", "video/mp4", false, -1));
+        } catch (Exception ignored) {
+        }
+
+        try {
+            String lbryHlsURL = futureLBRYHls.get(4, TimeUnit.SECONDS);
+            if (lbryHlsURL != null)
+                streams.videoStreams.add(0, new PipedStream(-1, lbryHlsURL, "HLS", "LBRY HLS", "application/x-mpegurl", false, -1));
+        } catch (Exception ignored) {
+        }
+
+        try {
+            streams.lbryId = futureLbryId.get(2, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
+
+        if (streams.dislikes < 0 && streams.likes >= 0) {
+            double rating;
+            try {
+                rating = futureDislikeRating.get(3, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                rating = -1;
+            }
+            if (rating > 1 && rating <= 5) {
+                streams.dislikes = Math.round(streams.likes * ((5 - rating) / (rating - 1)));
+            }
+        }
     }
 
     public static byte[] resolveClipId(String clipId) throws Exception {
@@ -342,7 +403,7 @@ public class StreamHandlers {
                     repliespage = mapper.writeValueAsString(comment.getReplies());
 
                 comments.add(new Comment(comment.getUploaderName(), getLastThumbnail(comment.getUploaderAvatars()),
-                        comment.getCommentId(), Optional.ofNullable(comment.getCommentText()).map(Description::getContent).orElse(null), comment.getTextualUploadDate(),
+                        comment.getCommentId(), Optional.ofNullable(comment.getCommentText()).map(Description::content).orElse(null), comment.getTextualUploadDate(),
                         substringYouTube(comment.getUploaderUrl()), repliespage, comment.getLikeCount(), comment.getReplyCount(),
                         comment.isHeartedByUploader(), comment.isPinned(), comment.isUploaderVerified(), comment.hasCreatorReply(), comment.isChannelOwner()));
             } catch (JsonProcessingException e) {
@@ -380,7 +441,7 @@ public class StreamHandlers {
                     repliespage = mapper.writeValueAsString(comment.getReplies());
 
                 comments.add(new Comment(comment.getUploaderName(), getLastThumbnail(comment.getUploaderAvatars()),
-                        comment.getCommentId(), Optional.ofNullable(comment.getCommentText()).map(Description::getContent).orElse(null), comment.getTextualUploadDate(),
+                        comment.getCommentId(), Optional.ofNullable(comment.getCommentText()).map(Description::content).orElse(null), comment.getTextualUploadDate(),
                         substringYouTube(comment.getUploaderUrl()), repliespage, comment.getLikeCount(), comment.getReplyCount(),
                         comment.isHeartedByUploader(), comment.isPinned(), comment.isUploaderVerified(), comment.hasCreatorReply(), comment.isChannelOwner()));
             } catch (JsonProcessingException e) {
